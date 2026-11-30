@@ -111,6 +111,11 @@ pub struct Tree {
     pub text_cache: TextCache,
     font_size_converter: Option<FontSizeConverter>,
 
+    // What changed in the drawing since a frame last asked, see `crate::damage`.
+    paint_changed: FxHashSet<NodeId>,
+    paint_changed_subtrees: FxHashSet<NodeId>,
+    paint_invalidated: bool,
+
     // Accessibility
     pub accessibility_groups: AccessibilityGroups,
     pub accessibility_diff: AccessibilityDirtyNodes,
@@ -145,7 +150,26 @@ impl Tree {
             self.font_size_converter = converter;
             self.layout.reset();
             self.text_cache.reset();
+            self.invalidate_paint();
         }
+    }
+
+    /// Everything drawn so far is stale for a reason no mutation tells, such as text shaped with other fonts or at
+    /// another size in boxes that did not move: the next damage is the whole window. See [`crate::damage`].
+    pub fn invalidate_paint(&mut self) {
+        self.paint_invalidated = true;
+    }
+
+    /// The nodes whose drawing changed since this was last asked, a changed subtree counted node by node; `None`
+    /// when everything has to be drawn again. See [`crate::damage`].
+    pub(crate) fn take_paint_changes(&mut self) -> Option<FxHashSet<NodeId>> {
+        let subtrees = std::mem::take(&mut self.paint_changed_subtrees);
+        let mut changed = std::mem::take(&mut self.paint_changed);
+        if std::mem::take(&mut self.paint_invalidated) {
+            return None;
+        }
+        changed.extend(crate::damage::with_descendants(self, subtrees));
+        Some(changed)
     }
 
     /// Rescale every layout node.
@@ -461,18 +485,22 @@ impl Tree {
                     self.layout.invalidate(node_id);
                 }
 
-                if !needs_render
-                    && (flags.intersects(
-                        DiffModifies::STYLE
-                            | DiffModifies::LAYER
-                            | DiffModifies::EFFECT
-                            | DiffModifies::TEXT_STYLE
-                            | DiffModifies::LAYOUT
-                            | DiffModifies::INNER_LAYOUT
-                            | DiffModifies::REORDER_LAYOUT,
-                    ))
-                {
+                if flags.intersects(
+                    DiffModifies::STYLE
+                        | DiffModifies::LAYER
+                        | DiffModifies::EFFECT
+                        | DiffModifies::TEXT_STYLE
+                        | DiffModifies::LAYOUT
+                        | DiffModifies::INNER_LAYOUT
+                        | DiffModifies::REORDER_LAYOUT,
+                ) {
                     needs_render = true;
+                    // What a partial redraw has to draw again (see `crate::damage`). Children put in another order
+                    // may now cover each other the other way round, so their whole subtree counts.
+                    self.paint_changed.insert(node_id);
+                    if flags.contains(DiffModifies::REORDER_LAYOUT) {
+                        self.paint_changed_subtrees.insert(node_id);
+                    }
                 }
 
                 if !needs_accessibility && (flags.intersects(DiffModifies::ACCESSIBILITY)) {
@@ -560,6 +588,16 @@ impl Tree {
                 }
             }
         });
+
+        // A cascade computes the layer, effects or text style of a whole subtree again, and with them how every node
+        // under its root is drawn (see `crate::damage`).
+        self.paint_changed_subtrees.extend(
+            layer_cascades
+                .iter()
+                .chain(&effects_cascades)
+                .chain(&text_style_cascades)
+                .copied(),
+        );
 
         hotpath::measure_block!("layer cascade", {
             // Run the layer state
