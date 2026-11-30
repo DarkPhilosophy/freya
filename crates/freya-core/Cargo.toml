@@ -7,7 +7,7 @@ license = "MIT"
 authors = ["Marc Espín <mespinsanz@gmail.com>"]
 readme = "../../README.md"
 homepage = "https://freyaui.dev/"
-repository = "https://github.com/marc2332/freya"
+repository = "https://github.com/freya-rs/freya"
 
 [lints]
 workspace = true
@@ -82,7 +82,7 @@ hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 hotreload = ["dep:subsecond", "dep:dioxus-devtools"]
 debug-integrity = []
 devtools = ["serde"]
-serde = ["dep:serde", "cursor-icon/serde"]
+serde = ["dep:serde", "accesskit/serde", "cursor-icon/serde"]
 test = []
 
 [[bench]]
