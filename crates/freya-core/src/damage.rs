@@ -62,10 +62,10 @@ pub struct PaintMemory {
 }
 
 impl PaintMemory {
-    /// Forget the last frame, and the changes noted since: the next damage is the whole window. For a target whose
-    /// content is gone, or a frame drawn without this memory.
+    /// Forget the last frame, and stop the tree noting changes: the next damage is the whole window. For a target
+    /// whose content is gone, or a frame drawn without this memory.
     pub fn forget(&mut self, tree: &mut Tree) {
-        tree.take_paint_changes();
+        tree.invalidate_paint();
         self.reach.clear();
         self.canvas = None;
     }
