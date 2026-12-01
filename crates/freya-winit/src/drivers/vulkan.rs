@@ -99,6 +99,7 @@ use crate::{
 
 /// Vulkan device extensions used by Skia.
 const DEVICE_EXTENSIONS: &[&CStr] = &[KHR_SWAPCHAIN_NAME];
+const ACQUIRE_TIMEOUT_NS: u64 = 50_000_000;
 
 /// DRM device major and minor numbers.
 #[derive(Clone, Copy, Debug)]
@@ -331,11 +332,10 @@ pub struct VulkanDriver {
     swapchain_extent: Extent2D,
     transparent: bool,
     wayland: bool,
-    /// One per swapchain image: Skia signals it, and the present of that image waits on it.
+    /// Present wait semaphores indexed by swapchain image.
     present_ready: Vec<Semaphore>,
     present_layout: MutableTextureState,
-    /// Signalled by each acquire.
-    in_flight_fence: Fence,
+    acquire_fence: Fence,
     gpu_cache_purged: bool,
 }
 
@@ -354,7 +354,7 @@ impl Drop for VulkanDriver {
             for semaphore in &self.present_ready {
                 device.destroy_semaphore(*semaphore, None);
             }
-            device.destroy_fence(self.in_flight_fence, None);
+            device.destroy_fence(self.acquire_fence, None);
             self.shared
                 .swapchain_fns
                 .destroy_swapchain(self.swapchain, None);
@@ -401,7 +401,7 @@ impl VulkanDriver {
                 vk::ImageLayout::PRESENT_SRC_KHR,
                 ash::vk::QUEUE_FAMILY_IGNORED,
             ),
-            in_flight_fence: Fence::null(),
+            acquire_fence: Fence::null(),
             gpu_cache_purged: false,
         };
 
@@ -419,8 +419,8 @@ impl VulkanDriver {
 
         driver.present_ready =
             create_semaphores(&driver.shared.device, driver.swapchain_images.len())?;
-        // Unsignalled: the first acquire signals it.
-        driver.in_flight_fence = unsafe {
+
+        driver.acquire_fence = unsafe {
             driver
                 .shared
                 .device
@@ -484,15 +484,12 @@ impl VulkanDriver {
             return Ok(());
         }
 
-        // The acquire signals the fence once the image may be written. Skia's own submission then draws into it,
-        // so the drawing never starts before the image is ours. It waits at most 50 ms: a window that cannot be
-        // shown now (hidden, being rotated, suspended) tries again on the next redraw instead of blocking.
         let (image_index, suboptimal) = match unsafe {
             self.shared.swapchain_fns.acquire_next_image(
                 self.swapchain,
-                50_000_000,
+                ACQUIRE_TIMEOUT_NS,
                 Semaphore::null(),
-                self.in_flight_fence,
+                self.acquire_fence,
             )
         } {
             Ok(acquired) => acquired,
@@ -524,19 +521,19 @@ impl VulkanDriver {
 
         self.gpu_cache_purged = false;
 
+        // Fence completion permits rendering and reuse of this image's present semaphore.
+        let acquire_fences = [self.acquire_fence];
+        let device = &self.shared.device;
         unsafe {
-            self.shared
-                .device
-                .wait_for_fences(&[self.in_flight_fence], true, u64::MAX)
+            device
+                .wait_for_fences(&acquire_fences, true, u64::MAX)
                 .map_err(Self::vulkan_to_driver_error)?;
-            self.shared
-                .device
-                .reset_fences(&[self.in_flight_fence])
+            device
+                .reset_fences(&acquire_fences)
                 .map_err(Self::vulkan_to_driver_error)?;
         }
 
         let image = self.swapchain_images[image_index as usize];
-        // Reacquiring this image proved its previous present no longer waits on this semaphore.
         let present_ready = self.present_ready[image_index as usize];
 
         let alloc = vk::Alloc::default();
@@ -574,8 +571,6 @@ impl VulkanDriver {
 
         window.pre_present_notify();
 
-        // Skia moves the image to the presentation layout and signals this image's semaphore in its own
-        // submission: no command buffer or submit of ours.
         {
             let mut semaphores =
                 [unsafe { backend_semaphores::make_vk(present_ready.as_raw() as _) }];
@@ -1023,11 +1018,7 @@ fn create_gr_context(
     Ok(gr_context)
 }
 
-/// One present semaphore per swapchain image. On failure none of them is left behind.
-fn create_semaphores(
-    device: &Device,
-    count: usize,
-) -> Result<Vec<Semaphore>, Box<dyn std::error::Error>> {
+fn create_semaphores(device: &Device, count: usize) -> Result<Vec<Semaphore>, ash::vk::Result> {
     let mut semaphores = Vec::with_capacity(count);
     for _ in 0..count {
         match unsafe { device.create_semaphore(&SemaphoreCreateInfo::default(), None) } {
@@ -1036,7 +1027,7 @@ fn create_semaphores(
                 for semaphore in semaphores {
                     unsafe { device.destroy_semaphore(semaphore, None) };
                 }
-                return Err(error.into());
+                return Err(error);
             }
         }
     }
